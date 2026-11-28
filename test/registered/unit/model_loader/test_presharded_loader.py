@@ -14,8 +14,9 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.model_loader.loader import PreshardedModelLoader
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
@@ -601,6 +602,50 @@ class TestShardConfig(unittest.TestCase):
                     other_name,
                     f"changing {field} must change the cache subfolder name",
                 )
+
+    def test_inkling2_qkvr_layout_separates_processed_weight_caches(self):
+        loader = object.__new__(PreshardedModelLoader)
+        configs = {}
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            mock.patch.object(
+                loader, "_compute_structural_signature", return_value="sig"
+            ),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.get_moe_cp_size", return_value=1
+            ),
+        ):
+            for arch in INKLING2_ARCHS:
+                with self.subTest(arch=arch):
+                    cfg = loader._collect_shard_config(
+                        SimpleNamespace(
+                            quantization=None,
+                            dtype=torch.bfloat16,
+                            hf_config=SimpleNamespace(architectures=[arch]),
+                        )
+                    )
+                    self.assertEqual(cfg["inkling2_qkvr_layout"], "kvqr")
+                    configs[arch] = cfg
+            other_cfg = loader._collect_shard_config(
+                SimpleNamespace(
+                    quantization=None,
+                    dtype=torch.bfloat16,
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                )
+            )
+            self.assertNotIn("inkling2_qkvr_layout", other_cfg)
+
+        cfg = next(iter(configs.values()))
+        old_config = dict(cfg)
+        del old_config["inkling2_qkvr_layout"]
+        self.assertNotEqual(
+            loader._build_subfolder_name(cfg),
+            loader._build_subfolder_name(old_config),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, loader.CHECKSUM_FILENAME), "w") as f:
+                json.dump({"shard_config": old_config}, f)
+            self.assertFalse(loader._shard_config_matches(tmp, cfg))
 
     def test_shard_config_matches_equality_and_missing(self):
         # Match must require exact stored equality; missing/mismatched
